@@ -2,12 +2,14 @@
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 SRC_DIR = os.path.join(os.path.dirname(__file__), os.pardir, "src")
 sys.path.insert(0, os.path.abspath(SRC_DIR))
 
-from main import MAX_ADDRESS, MAX_CONST, command_to_text, parse_program
+from main import (MAX_ADDRESS, MAX_CONST, assemble, bytes_to_text,
+                  parse_program)
 
 TESTS_DIR = os.path.dirname(__file__)
 SPEC_FILE = os.path.join(TESTS_DIR, "programs", "spec_tests.asm")
@@ -37,10 +39,27 @@ class SpecTests(unittest.TestCase):
         result = parse_program("mem[acc] = bswap(mem[38])")
         self.assertEqual(result, [{"A": 5, "B": 38}])
 
-    def test_text_format(self):
-        """Поля выводятся в виде 'A=3, B=390'."""
-        self.assertEqual(command_to_text({"A": 3, "B": 390}), "A=3, B=390")
-        self.assertEqual(command_to_text({"A": 6}), "A=6")
+    def test_machine_code(self):
+        """Байты команд совпадают с тестами из спецификации."""
+        cases = [
+            ("acc = 390", "0x33, 0x0C, 0x00, 0x00"),
+            ("acc = mem[acc]", "0x06, 0x00, 0x00, 0x00"),
+            ("mem[704] = acc", "0x00, 0x16, 0x00, 0x00"),
+            ("mem[acc] = bswap(mem[38])", "0x35, 0x01, 0x00, 0x00"),
+        ]
+        for source, expected in cases:
+            code = assemble(parse_program(source))
+            self.assertEqual(bytes_to_text(code), [expected])
+
+    def test_command_size(self):
+        """Каждая команда занимает 4 байта."""
+        code = assemble(parse_program("acc = 1\nacc = mem[acc]"))
+        self.assertEqual(len(code), 8)
+
+    def test_max_values_machine_code(self):
+        """Наибольшие значения полей помещаются в 4 байта."""
+        code = assemble(parse_program(f"acc = {MAX_CONST}"))
+        self.assertEqual(bytes_to_text(code), ["0xFB, 0xFF, 0xFF, 0x01"])
 
     def test_spec_file(self):
         """Файл spec_tests.asm содержит все тесты спецификации."""
@@ -123,14 +142,41 @@ class CommandLineTests(unittest.TestCase):
     def run_main(self, *args):
         """Запускает src/main.py и возвращает результат."""
         command = [sys.executable, MAIN_FILE, *args]
-        return subprocess.run(command, capture_output=True)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        return subprocess.run(command, capture_output=True, env=env)
 
     def test_test_mode(self):
-        """Режим --test печатает поля и значения команд."""
-        result = self.run_main(SPEC_FILE, "out.bin", "--test")
+        """Режим --test печатает байты команд и размер файла."""
+        with tempfile.TemporaryDirectory() as folder:
+            output = os.path.join(folder, "out.bin")
+            result = self.run_main(SPEC_FILE, output, "--test")
         lines = result.stdout.decode("utf-8").splitlines()
-        self.assertEqual(lines, ["A=3, B=390", "A=6", "A=0, B=704",
-                                 "A=5, B=38"])
+        self.assertEqual(lines, [
+            "0x33, 0x0C, 0x00, 0x00",
+            "0x06, 0x00, 0x00, 0x00",
+            "0x00, 0x16, 0x00, 0x00",
+            "0x35, 0x01, 0x00, 0x00",
+            "Размер двоичного файла: 16 байт",
+        ])
+
+    def test_binary_file(self):
+        """Результат записывается в двоичный файл."""
+        with tempfile.TemporaryDirectory() as folder:
+            output = os.path.join(folder, "out.bin")
+            result = self.run_main(SPEC_FILE, output)
+            with open(output, "rb") as file:
+                data = file.read()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(data), 16)
+        self.assertEqual(data[:4], bytes([0x33, 0x0C, 0x00, 0x00]))
+
+    def test_size_message(self):
+        """Без --test печатается только размер файла в байтах."""
+        with tempfile.TemporaryDirectory() as folder:
+            output = os.path.join(folder, "out.bin")
+            result = self.run_main(SPEC_FILE, output)
+        text = result.stdout.decode("utf-8").strip()
+        self.assertEqual(text, "Размер двоичного файла: 16 байт")
 
     def test_missing_file(self):
         """Если файла нет, программа завершается с ошибкой."""
